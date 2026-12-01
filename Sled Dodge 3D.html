@@ -1,0 +1,976 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Sled Dodge 3D</title>
+<style>
+  :root { box-sizing: border-box; }
+  html, body {
+    margin: 0; width: 100%; height: 100%; overflow: hidden;
+    background: #cfe2f3; color: #1b2a3a;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  canvas { display: block; touch-action: none; }
+  .hud { position: fixed; font-weight: 600; pointer-events: none; text-shadow: 0 1px 0 rgba(255,255,255,0.6); }
+  #hud-left { top: 14px; left: 16px; font-size: 18px; }
+  #hud-right { top: 14px; right: 16px; font-size: 18px; text-align: right; }
+  #hud-items { top: 44px; left: 16px; font-size: 14px; }
+  .card { background: rgba(255,255,255,0.93); border-radius: 14px; box-sizing: border-box; padding: 20px 22px; }
+  #panel { position: fixed; left: 50%; top: 35%; transform: translate(-50%, -50%); width: min(480px, calc(100% - 40px)); text-align: center; }
+  #panel h1 { margin: 0 0 8px; font-size: 28px; }
+  #panel p { margin: 6px 0; font-size: 16px; }
+  .hidden { display: none !important; }
+  .btn {
+    font: 600 15px system-ui, sans-serif; padding: 9px 16px; margin: 4px;
+    border: 0; border-radius: 10px; background: #1f3b73; color: #fff; cursor: pointer;
+  }
+  .btn:disabled { background: #9aa7b8; cursor: default; }
+  .btn.alt { background: #e4572e; }
+  .btn.ghost { background: #e3ebf5; color: #1b2a3a; }
+  #shop { position: fixed; inset: 0; background: rgba(20,35,55,0.55); display: flex; align-items: center; justify-content: center; padding: 16px; box-sizing: border-box; }
+  #shop-card { width: min(640px, 100%); max-height: 100%; overflow: auto; }
+  #shop-card h2 { margin: 0; font-size: 24px; }
+  #shop-card h3 { margin: 16px 0 4px; font-size: 16px; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 0; border-bottom: 1px solid #e3ebf5; font-size: 15px; }
+  .sub { font-size: 13px; color: #5b6b7d; }
+  .swatch { display: inline-block; width: 14px; height: 14px; border-radius: 4px; margin-right: 6px; vertical-align: middle; }
+  #toast {
+    position: fixed; left: 50%; bottom: 28px; transform: translate(-50%, 20px);
+    background: rgba(27,42,58,0.92); color: #fff; padding: 10px 16px; border-radius: 10px;
+    font-size: 15px; opacity: 0; transition: opacity 0.2s, transform 0.2s; pointer-events: none;
+  }
+  #toast.show { opacity: 1; transform: translate(-50%, 0); }
+</style>
+</head>
+<body>
+<div id="hud-left" class="hud">0 m</div>
+<div id="hud-right" class="hud">Coins 0 · Best 0 m</div>
+<div id="hud-items" class="hud"></div>
+
+<div id="panel" class="card ui">
+  <h1 id="panel-title"></h1>
+  <p id="panel-line1"></p>
+  <p id="panel-line2"></p>
+  <p>
+    <button class="btn" id="btn-start">Start run</button>
+    <button class="btn ghost" id="btn-shop">Shop</button>
+  </p>
+</div>
+
+<div id="shop" class="ui hidden">
+  <div id="shop-card" class="card">
+    <div style="display:flex; justify-content:space-between; align-items:center;">
+      <h2>Shop</h2>
+      <button class="btn ghost" id="btn-shop-close">Close</button>
+    </div>
+    <p id="shop-coins" style="margin: 6px 0 4px; font-weight: 600;"></p>
+    <div id="shop-body"></div>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+(() => {
+  "use strict";
+
+  // ---------- Configuration ----------
+  const SAVE_KEY = "sledDodge3DSave";
+  const TRACK_HALF = 7;
+  const SLED_HX = 0.75;
+  const SLED_HZ = 1.0;
+  const HIT_PAD = 0.2;
+  const WALL_CRASH_SPEED = 14;   // sideways speed (units/s) at wall contact that counts as a crash
+  const IMMUNITY_TIME = 10;
+  const BASE_SPEED = 12;
+  const MAX_SPEED = 38;
+  const SPEED_RAMP = 0.22;
+  const SPAWN_Z = -75;
+  const DESPAWN_Z = 16;
+  const RESTART_DELAY = 0.8;
+  const ROLLER_R = 1.1;
+  const SNOW_COUNT = 350;
+  const CAM_POS = new THREE.Vector3(0, 4.2, 9);
+  const CAM_TARGET = new THREE.Vector3(0, 0.8, -12);
+
+  const OBSTACLE_DEFS = {
+    tree:    { weight: 30, hx: 1.0,      hz: 1.0, vx: 0,   life: 0 },
+    rock:    { weight: 20, hx: 1.0,      hz: 0.9, vx: 0,   life: 0 },
+    snowman: { weight: 16, hx: 0.9,      hz: 0.9, vx: 0,   life: 0 },
+    cow:     { weight: 12, hx: 1.9,      hz: 0.6, vx: 2.8, life: 9 },
+    roller:  { weight: 18, hx: ROLLER_R, hz: 1.1, vx: 6.5, life: 6 }
+  };
+  const LABELS = {
+    tree: "a tree", rock: "a rock", snowman: "a snowman",
+    cow: "a cow", roller: "a roller", wall: "the side wall"
+  };
+  const TOTAL_WEIGHT = Object.values(OBSTACLE_DEFS).reduce((s, d) => s + d.weight, 0);
+
+  const SHOP_ITEMS = {
+    shield: { name: "Shield", desc: "Blocks one crash, from an obstacle or a side wall.", price: 40 },
+    immunity: { name: "Immunity", desc: "Ten seconds of invincibility at the start of your next run.", price: 80 }
+  };
+  const SLEDS = [
+    { id: "classic", name: "Classic Red", price: 0,   body: 0xe4572e, runner: 0x4a5a6a },
+    { id: "racer",   name: "Blue Racer",  price: 60,  body: 0x2f6fd6, runner: 0x222a36 },
+    { id: "gold",    name: "Gold Flyer",  price: 150, body: 0xf2b531, runner: 0x8a6d1f },
+    { id: "neon",    name: "Neon Green",  price: 220, body: 0x3ee07a, runner: 0x1d3b2b }
+  ];
+  const RIDERS = [
+    { id: "rookie", name: "Rookie",     price: 0,   suit: 0x1f3b73, helmet: 0xffd23f },
+    { id: "pilot",  name: "Pilot",      price: 60,  suit: 0x2d7d46, helmet: 0xc0392b },
+    { id: "ninja",  name: "Ninja",      price: 150, suit: 0x222222, helmet: 0x6c3fa0 },
+    { id: "astro",  name: "Astronaut",  price: 220, suit: 0xf0f0f0, helmet: 0x2c8fd6 }
+  ];
+
+  const COLORS = {
+    trunk: 0x6e4b2a, pine: 0x2e7d4f, snow: 0xffffff, rock: 0x7c8794,
+    carrot: 0xf08a24, black: 0x222222, cow: 0xffffff, cowDark: 0x2b2b2b,
+    pink: 0xf2b8b5, horn: 0xe8dcc0, log: 0x8b5a2b, logDark: 0x5a3818,
+    coin: 0xffc83d, rail: 0x3c4c5e, skin: 0xf2c79b, rider: 0x1f3b73
+  };
+
+  // ---------- Save data ----------
+  function defaultSave() {
+    return { coins: 0, best: 0, shield: 0, immunity: 0, sleds: ["classic"], riders: ["rookie"], sled: "classic", rider: "rookie" };
+  }
+
+  function loadSave() {
+    try {
+      const s = JSON.parse(localStorage.getItem(SAVE_KEY));
+      if (s && typeof s === "object") return Object.assign(defaultSave(), s);
+    } catch (e) { /* storage unavailable or corrupt */ }
+    return defaultSave();
+  }
+
+  function persist() {
+    try { localStorage.setItem(SAVE_KEY, JSON.stringify(save)); } catch (e) { /* storage unavailable */ }
+  }
+
+  let save = loadSave();
+  const findById = (list, id) => list.find(i => i.id === id) || list[0];
+
+  // ---------- Renderer, scene, camera ----------
+  const renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.domElement.style.cursor = "none";
+  document.body.insertBefore(renderer.domElement, document.body.firstChild);
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0xcfe2f3);
+  scene.fog = new THREE.Fog(0xcfe2f3, 28, 115);
+  const camera = new THREE.PerspectiveCamera(60, 1, 0.1, 300);
+
+  scene.add(new THREE.HemisphereLight(0xffffff, 0x8fa3b8, 0.9));
+  const sun = new THREE.DirectionalLight(0xffffff, 0.85);
+  sun.position.set(6, 14, 6);
+  sun.castShadow = true;
+  sun.shadow.mapSize.set(1024, 1024);
+  sun.shadow.camera.left = -20;
+  sun.shadow.camera.right = 20;
+  sun.shadow.camera.top = 20;
+  sun.shadow.camera.bottom = -20;
+  sun.shadow.camera.near = 1;
+  sun.shadow.camera.far = 60;
+  sun.shadow.camera.updateProjectionMatrix();
+  scene.add(sun);
+
+  function applyCamera(shakeAmt) {
+    camera.position.set(
+      CAM_POS.x + (Math.random() - 0.5) * shakeAmt,
+      CAM_POS.y + (Math.random() - 0.5) * shakeAmt,
+      CAM_POS.z
+    );
+    camera.lookAt(CAM_TARGET);
+    camera.updateMatrixWorld();
+  }
+
+  // ---------- Mesh helpers ----------
+  const matCache = new Map();
+  function mat(color) {
+    if (!matCache.has(color)) matCache.set(color, new THREE.MeshLambertMaterial({ color }));
+    return matCache.get(color);
+  }
+
+  function part(geometry, color, x = 0, y = 0, z = 0) {
+    const m = new THREE.Mesh(geometry, mat(color));
+    m.position.set(x, y, z);
+    m.castShadow = true;
+    return m;
+  }
+
+  function buildTree() {
+    const g = new THREE.Group();
+    g.add(part(new THREE.CylinderGeometry(0.18, 0.22, 1.0, 8), COLORS.trunk, 0, 0.5, 0));
+    g.add(part(new THREE.ConeGeometry(1.0, 1.7, 9), COLORS.pine, 0, 1.6, 0));
+    g.add(part(new THREE.ConeGeometry(0.78, 1.4, 9), COLORS.pine, 0, 2.5, 0));
+    g.add(part(new THREE.ConeGeometry(0.5, 1.1, 9), COLORS.pine, 0, 3.3, 0));
+    g.add(part(new THREE.ConeGeometry(0.2, 0.4, 8), COLORS.snow, 0, 3.95, 0));
+    return g;
+  }
+
+  function buildRock() {
+    const g = new THREE.Group();
+    const rock = part(new THREE.DodecahedronGeometry(0.9, 0), COLORS.rock, 0, 0.6, 0);
+    rock.scale.set(1.15, 0.8, 1.0);
+    g.add(rock);
+    const cap = part(new THREE.SphereGeometry(0.55, 10, 6), COLORS.snow, 0, 1.2, 0);
+    cap.scale.set(1.1, 0.35, 1.0);
+    g.add(cap);
+    return g;
+  }
+
+  function buildSnowman() {
+    const g = new THREE.Group();
+    g.add(part(new THREE.SphereGeometry(0.9, 14, 10), COLORS.snow, 0, 0.9, 0));
+    g.add(part(new THREE.SphereGeometry(0.65, 14, 10), COLORS.snow, 0, 2.2, 0));
+    g.add(part(new THREE.SphereGeometry(0.45, 12, 10), COLORS.snow, 0, 3.1, 0));
+    const carrot = part(new THREE.ConeGeometry(0.09, 0.55, 8), COLORS.carrot, 0, 3.1, 0.75);
+    carrot.rotation.x = Math.PI / 2;
+    g.add(carrot);
+    g.add(part(new THREE.CylinderGeometry(0.5, 0.5, 0.08, 14), COLORS.black, 0, 3.58, 0));
+    g.add(part(new THREE.CylinderGeometry(0.32, 0.34, 0.5, 14), COLORS.black, 0, 3.85, 0));
+    g.add(part(new THREE.SphereGeometry(0.06, 6, 6), COLORS.black, -0.16, 3.2, 0.43));
+    g.add(part(new THREE.SphereGeometry(0.06, 6, 6), COLORS.black, 0.16, 3.2, 0.43));
+    g.add(part(new THREE.SphereGeometry(0.07, 6, 6), COLORS.black, 0, 2.25, 0.66));
+    g.add(part(new THREE.SphereGeometry(0.07, 6, 6), COLORS.black, 0, 1.95, 0.7));
+    return g;
+  }
+
+  function buildCow() {
+    // Head points toward +x. Rotated at runtime for leftward walkers.
+    const g = new THREE.Group();
+    g.add(part(new THREE.BoxGeometry(2.4, 1.0, 1.1), COLORS.cow, 0, 1.0, 0));
+    for (const [lx, lz] of [[-0.8, -0.38], [-0.8, 0.38], [0.8, -0.38], [0.8, 0.38]]) {
+      g.add(part(new THREE.BoxGeometry(0.22, 0.95, 0.22), COLORS.cowDark, lx, 0.475, lz));
+    }
+    g.add(part(new THREE.BoxGeometry(0.8, 0.5, 0.02), COLORS.cowDark, -0.3, 1.1, 0.56));
+    g.add(part(new THREE.BoxGeometry(0.6, 0.45, 0.02), COLORS.cowDark, 0.6, 1.2, -0.56));
+    g.add(part(new THREE.BoxGeometry(0.7, 0.7, 0.7), COLORS.cow, 1.55, 1.3, 0));
+    g.add(part(new THREE.BoxGeometry(0.32, 0.26, 0.5), COLORS.pink, 1.98, 1.15, 0));
+    g.add(part(new THREE.ConeGeometry(0.06, 0.25, 6), COLORS.horn, 1.5, 1.8, 0.2));
+    g.add(part(new THREE.ConeGeometry(0.06, 0.25, 6), COLORS.horn, 1.5, 1.8, -0.2));
+    g.add(part(new THREE.SphereGeometry(0.06, 6, 6), COLORS.black, 1.9, 1.4, 0.2));
+    g.add(part(new THREE.SphereGeometry(0.06, 6, 6), COLORS.black, 1.9, 1.4, -0.2));
+    g.add(part(new THREE.CylinderGeometry(0.03, 0.03, 0.7, 4), COLORS.cowDark, -1.3, 1.2, 0));
+    return g;
+  }
+
+  function buildRoller() {
+    // Root holds one spinner. The spinner turns about the roller's own axis (z).
+    const root = new THREE.Group();
+    const spinner = new THREE.Group();
+    const barrel = part(new THREE.CylinderGeometry(ROLLER_R, ROLLER_R, 2.2, 14), COLORS.log);
+    barrel.rotation.x = Math.PI / 2;
+    spinner.add(barrel);
+    for (let k = 0; k < 4; k++) {
+      const a = (k * Math.PI) / 4;
+      const r = ROLLER_R + 0.02;
+      spinner.add(part(new THREE.BoxGeometry(0.14, 0.14, 2.25), COLORS.logDark, Math.cos(a) * r, Math.sin(a) * r, 0));
+    }
+    root.add(spinner);
+    return root;
+  }
+
+  function buildCoin() {
+    const g = new THREE.Group();
+    const spin = new THREE.Group();
+    const disc = part(new THREE.CylinderGeometry(0.5, 0.5, 0.12, 16), COLORS.coin);
+    disc.rotation.x = Math.PI / 2;
+    spin.add(disc);
+    g.add(spin);
+    return g;
+  }
+
+  const templates = {
+    tree: buildTree(),
+    rock: buildRock(),
+    snowman: buildSnowman(),
+    cow: buildCow(),
+    roller: buildRoller(),
+    coin: buildCoin()
+  };
+
+  // ---------- Track, rails, scenery, snow ----------
+  const tiles = [];
+  const tileGeo = new THREE.PlaneGeometry(70, 10);
+  for (let i = 0; i < 9; i++) {
+    const tile = new THREE.Mesh(tileGeo, new THREE.MeshLambertMaterial({ color: i % 2 ? 0xf6fbff : 0xe6f0fa }));
+    tile.rotation.x = -Math.PI / 2;
+    tile.position.set(0, 0, -75 + i * 10);
+    tile.receiveShadow = true;
+    scene.add(tile);
+    tiles.push(tile);
+  }
+
+  for (const side of [-1, 1]) {
+    scene.add(part(new THREE.BoxGeometry(0.25, 0.5, 170), COLORS.rail, side * TRACK_HALF, 0.25, -55));
+  }
+
+  function placeDecor(d, initial) {
+    const side = Math.random() < 0.5 ? -1 : 1;
+    d.position.x = side * (TRACK_HALF + 2.8 + Math.random() * 7);
+    d.position.z = initial ? -80 + Math.random() * 95 : -80 - Math.random() * 10;
+  }
+
+  const decor = [];
+  for (let i = 0; i < 18; i++) {
+    const d = templates.tree.clone();
+    const s = 0.9 + Math.random() * 0.8;
+    d.scale.set(s, s, s);
+    placeDecor(d, true);
+    scene.add(d);
+    decor.push(d);
+  }
+
+  const snowPositions = new Float32Array(SNOW_COUNT * 3);
+  for (let i = 0; i < SNOW_COUNT; i++) {
+    snowPositions[i * 3] = (Math.random() - 0.5) * 50;
+    snowPositions[i * 3 + 1] = Math.random() * 16;
+    snowPositions[i * 3 + 2] = -70 + Math.random() * 90;
+  }
+  const snowGeo = new THREE.BufferGeometry();
+  snowGeo.setAttribute("position", new THREE.BufferAttribute(snowPositions, 3));
+  scene.add(new THREE.Points(snowGeo, new THREE.PointsMaterial({
+    color: 0xffffff, size: 0.14, transparent: true, opacity: 0.85, depthWrite: false
+  })));
+
+  // ---------- Sled and rider (skins are applied from save data) ----------
+  const sled = new THREE.Group();
+  const runners = [
+    part(new THREE.BoxGeometry(0.1, 0.1, 2.4), 0x4a5a6a, -0.55, 0.05, 0),
+    part(new THREE.BoxGeometry(0.1, 0.1, 2.4), 0x4a5a6a, 0.55, 0.05, 0)
+  ];
+  const sledBody = part(new THREE.BoxGeometry(1.5, 0.3, 2.0), 0xe4572e, 0, 0.3, 0);
+  sled.add(...runners, sledBody);
+
+  const rider = new THREE.Group();
+  rider.position.set(0, 0.45, -0.05);
+  rider.rotation.x = -0.2;
+  const torso = part(new THREE.BoxGeometry(0.6, 0.8, 0.5), COLORS.rider, 0, 0.4, 0);
+  const head = part(new THREE.SphereGeometry(0.26, 12, 10), COLORS.skin, 0, 1.0, 0);
+  const helmet = part(new THREE.SphereGeometry(0.3, 12, 8, 0, Math.PI * 2, 0, Math.PI / 2), 0xffd23f, 0, 1.05, 0);
+  const arms = [-0.38, 0.38].map(x => {
+    const a = part(new THREE.BoxGeometry(0.16, 0.6, 0.16), COLORS.rider, x, 0.6, -0.2);
+    a.rotation.x = -0.9;
+    return a;
+  });
+  rider.add(torso, head, helmet, ...arms);
+  sled.add(rider);
+  scene.add(sled);
+
+  function applySkins() {
+    const s = findById(SLEDS, save.sled);
+    const r = findById(RIDERS, save.rider);
+    sledBody.material = mat(s.body);
+    for (const m of runners) m.material = mat(s.runner);
+    torso.material = mat(r.suit);
+    for (const a of arms) a.material = mat(r.suit);
+    helmet.material = mat(r.helmet);
+  }
+
+  // ---------- Mouse to sled mapping ----------
+  // A ray from the camera through the mouse, at the sled's screen height, is
+  // intersected with the plane z = 0 where the sled sits. The sled's world x
+  // therefore lines up with the mouse's screen x.
+  const raycaster = new THREE.Raycaster();
+  const trackPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
+  const ndc = new THREE.Vector2();
+  const hitPoint = new THREE.Vector3();
+  const sledCenter = new THREE.Vector3(0, 0.6, 0);
+  let sledScreenY = 0;
+  let pointerNdcX = 0;
+
+  function mouseToSledX() {
+    ndc.set(pointerNdcX, sledScreenY);
+    raycaster.setFromCamera(ndc, camera);
+    return raycaster.ray.intersectPlane(trackPlane, hitPoint) ? hitPoint.x : 0;
+  }
+
+  // ---------- Audio (synthesized with Web Audio, no files needed) ----------
+  const Sfx = (() => {
+    let ctx = null;
+    let master = null;
+    let windGain = null;
+    let muted = false;
+    try { muted = localStorage.getItem("sledDodge3DMuted") === "1"; } catch (e) { /* storage unavailable */ }
+
+    function init() {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (ctx || !AC) return;
+      ctx = new AC();
+      master = ctx.createGain();
+      master.gain.value = muted ? 0 : 0.6;
+      master.connect(ctx.destination);
+
+      const buf = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.loop = true;
+      const band = ctx.createBiquadFilter();
+      band.type = "bandpass";
+      band.frequency.value = 500;
+      band.Q.value = 0.6;
+      windGain = ctx.createGain();
+      windGain.gain.value = 0;
+      src.connect(band);
+      band.connect(windGain);
+      windGain.connect(master);
+      src.start();
+    }
+
+    function tone(type, f0, f1, t, dur, vol) {
+      const o = ctx.createOscillator();
+      const g = ctx.createGain();
+      o.type = type;
+      o.frequency.setValueAtTime(f0, t);
+      if (f1 !== f0) o.frequency.exponentialRampToValueAtTime(f1, t + dur);
+      g.gain.setValueAtTime(vol, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+      o.connect(g);
+      g.connect(master);
+      o.start(t);
+      o.stop(t + dur + 0.02);
+    }
+
+    function burst(t, dur, vol, filterType, freq) {
+      const len = Math.floor(ctx.sampleRate * dur);
+      const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      const f = ctx.createBiquadFilter();
+      f.type = filterType;
+      f.frequency.value = freq;
+      const g = ctx.createGain();
+      g.gain.value = vol;
+      src.connect(f);
+      f.connect(g);
+      g.connect(master);
+      src.start(t);
+    }
+
+    const sounds = {
+      start(t) { tone("square", 300, 700, t, 0.25, 0.12); tone("square", 450, 900, t + 0.12, 0.25, 0.1); },
+      coin(t) { tone("square", 988, 988, t, 0.08, 0.12); tone("square", 1319, 1319, t + 0.07, 0.14, 0.12); },
+      crash(t) { tone("sine", 140, 40, t, 0.5, 0.9); burst(t, 0.5, 0.6, "lowpass", 900); },
+      wallCrash(t) { tone("sawtooth", 260, 90, t, 0.45, 0.25); tone("triangle", 1500, 700, t, 0.25, 0.15); burst(t, 0.3, 0.7, "highpass", 1200); },
+      bump(t, v) { tone("sine", 180, 90, t, 0.15, 0.4 * v); burst(t, 0.08, 0.2 * v, "lowpass", 600); },
+      shield(t) { tone("triangle", 600, 1400, t, 0.35, 0.2); tone("triangle", 900, 1800, t + 0.08, 0.3, 0.12); }
+    };
+
+    function play(name, v = 1) {
+      if (!ctx || muted || !sounds[name]) return;
+      if (ctx.state === "suspended") ctx.resume();
+      sounds[name](ctx.currentTime + 0.01, Math.max(0.05, v));
+    }
+
+    function ambient(ratio) {
+      if (!ctx || !windGain) return;
+      windGain.gain.setTargetAtTime(muted ? 0 : 0.02 + ratio * 0.12, ctx.currentTime, 0.2);
+    }
+
+    function unlock() {
+      init();
+      if (ctx && ctx.state === "suspended") ctx.resume();
+    }
+
+    function toggleMute() {
+      muted = !muted;
+      try { localStorage.setItem("sledDodge3DMuted", muted ? "1" : "0"); } catch (e) { /* storage unavailable */ }
+      if (master) master.gain.setTargetAtTime(muted ? 0 : 0.6, ctx.currentTime, 0.05);
+      toast(muted ? "Sound off" : "Sound on");
+    }
+
+    return { unlock, play, ambient, toggleMute, get muted() { return muted; } };
+  })();
+
+  // ---------- Game state ----------
+  function clamp(v, lo, hi) {
+    return Math.max(lo, Math.min(hi, v));
+  }
+
+  function createGame(status) {
+    return {
+      status,                 // "ready" | "playing" | "over"
+      time: 0,
+      distance: 0,
+      speed: BASE_SPEED,
+      spawnTimer: 0.8,
+      coinTimer: 1.5,
+      obstacles: [],
+      pickups: [],
+      sledX: 0,
+      prevRaw: 0,
+      sledExtra: 0,
+      runCoins: 0,
+      immune: 0,
+      overTimer: 0,
+      shake: 0,
+      hitType: null,
+      yankDir: 0
+    };
+  }
+
+  let game = createGame("ready");
+  let lastSledX = 0;
+  let shopOpen = false;
+
+  function pickType() {
+    let r = Math.random() * TOTAL_WEIGHT;
+    for (const name of Object.keys(OBSTACLE_DEFS)) {
+      r -= OBSTACLE_DEFS[name].weight;
+      if (r <= 0) return name;
+    }
+    return "tree";
+  }
+
+  function spawnObstacle(g) {
+    const type = pickType();
+    const def = OBSTACLE_DEFS[type];
+    const range = TRACK_HALF - def.hx;
+    let x = null;
+    for (let attempt = 0; attempt < 6 && x === null; attempt++) {
+      const candidate = (Math.random() * 2 - 1) * range;
+      const clear = g.obstacles.every(o =>
+        Math.abs(o.z - SPAWN_Z) > 8 || Math.abs(o.x - candidate) > o.hx + def.hx + 1.4
+      );
+      if (clear) x = candidate;
+    }
+    if (x === null) return;
+
+    const dir = Math.random() < 0.5 ? -1 : 1;
+    const isRoller = type === "roller";
+    const mesh = templates[type].clone();
+    mesh.position.set(x, isRoller ? ROLLER_R : 0, SPAWN_Z);
+    if (type === "cow") mesh.rotation.y = dir > 0 ? 0 : Math.PI;
+    scene.add(mesh);
+
+    g.obstacles.push({
+      type, mesh, x, z: SPAWN_Z, prevZ: SPAWN_Z,
+      hx: def.hx, hz: def.hz, vx: def.vx * dir, life: def.life,
+      spinner: isRoller ? mesh.children[0] : null,
+      spent: false
+    });
+  }
+
+  function spawnCoinLine(g) {
+    const x = (Math.random() * 2 - 1) * (TRACK_HALF - 1);
+    for (let i = 0; i < 4; i++) {
+      const mesh = templates.coin.clone();
+      const z = SPAWN_Z + 6 + i * 1.6;
+      mesh.position.set(x, 0.9, z);
+      scene.add(mesh);
+      g.pickups.push({ mesh, spinner: mesh.children[0], x, z, taken: false });
+    }
+  }
+
+  // Immunity or a shield cancels a hit. Immunity blocks everything; a shield is used up.
+  function blocked(g) {
+    if (g.immune > 0) return true;
+    if (save.shield > 0) {
+      save.shield--;
+      persist();
+      Sfx.play("shield");
+      toast("Shield absorbed the hit");
+      return true;
+    }
+    return false;
+  }
+
+  function crash(g, type, dir) {
+    g.status = "over";
+    g.overTimer = 0;
+    g.shake = 0.5;
+    g.hitType = type;
+    g.yankDir = dir || 0;
+    Sfx.play(type === "wall" ? "wallCrash" : "crash");
+    save.coins += g.runCoins;
+    save.best = Math.max(save.best, Math.floor(g.distance));
+    persist();
+  }
+
+  function startRun() {
+    Sfx.play("start");
+    for (const o of game.obstacles) scene.remove(o.mesh);
+    for (const p of game.pickups) scene.remove(p.mesh);
+    game = createGame("playing");
+    if (save.immunity > 0) {
+      save.immunity--;
+      game.immune = IMMUNITY_TIME;
+      persist();
+      toast("Immunity active for 10 seconds");
+    }
+  }
+
+  function scrollWorld(scroll, dt) {
+    for (const t of tiles) {
+      t.position.z += scroll;
+      if (t.position.z > 15) t.position.z -= 90;
+    }
+    for (const d of decor) {
+      d.position.z += scroll;
+      if (d.position.z > 17) placeDecor(d, false);
+    }
+    const p = snowGeo.attributes.position.array;
+    for (let i = 0; i < SNOW_COUNT; i++) {
+      const k = i * 3;
+      p[k + 1] -= 1.6 * dt;
+      if (p[k + 1] < 0) p[k + 1] += 16;
+      p[k + 2] += scroll * 0.7;
+      if (p[k + 2] > 16) p[k + 2] -= 90;
+    }
+    snowGeo.attributes.position.needsUpdate = true;
+  }
+
+  function update(dt) {
+    const g = game;
+    g.shake = Math.max(0, g.shake - dt);
+    if (g.immune > 0 && g.status === "playing") g.immune = Math.max(0, g.immune - dt);
+    const limit = TRACK_HALF - SLED_HX;
+
+    if (g.status === "over") {
+      g.overTimer += dt;
+    } else {
+      const raw = mouseToSledX();
+      if (g.status === "playing") {
+        const crossing = Math.abs(raw) > limit && Math.abs(g.prevRaw) <= limit;
+        if (crossing) {
+          const impact = Math.abs(raw - g.prevRaw) / Math.max(dt, 1e-3);
+          if (impact > 3) Sfx.play("bump", impact / WALL_CRASH_SPEED);
+          if (impact > WALL_CRASH_SPEED && !blocked(g)) {
+            crash(g, "wall", Math.sign(raw));
+          }
+        }
+      }
+      g.prevRaw = raw;
+      g.sledX = clamp(raw, -limit, limit);
+    }
+
+    // Sled and rider visuals. A wall crash throws the rider toward that wall.
+    const over = g.status === "over";
+    const pull = over ? g.yankDir : 0;
+    g.sledExtra += (pull * 1.0 - g.sledExtra) * Math.min(1, dt * 5);
+    sled.position.x = g.sledX + g.sledExtra;
+    rider.position.x += (pull * 0.9 - rider.position.x) * Math.min(1, dt * 8);
+    rider.rotation.z += ((pull ? -pull * 0.8 : 0) - rider.rotation.z) * Math.min(1, dt * 8);
+
+    const bankVel = (g.sledX - lastSledX) / Math.max(dt, 1e-3);
+    lastSledX = g.sledX;
+    let tilt = clamp(-bankVel * 0.03, -0.3, 0.3);
+    if (over) tilt = pull ? -pull * 1.0 : -1.25;
+    sled.rotation.z += (tilt - sled.rotation.z) * Math.min(1, dt * 6);
+
+    if (g.status !== "playing") return;
+
+    g.time += dt;
+    g.speed = Math.min(MAX_SPEED, BASE_SPEED + g.time * SPEED_RAMP);
+    const scroll = g.speed * dt;
+    g.distance += scroll;
+    scrollWorld(scroll, dt);
+
+    g.spawnTimer -= dt;
+    if (g.spawnTimer <= 0) {
+      spawnObstacle(g);
+      g.spawnTimer = Math.max(0.45, 1.0 - g.time * 0.006) * (0.6 + Math.random() * 0.8);
+    }
+
+    g.coinTimer -= dt;
+    if (g.coinTimer <= 0) {
+      spawnCoinLine(g);
+      g.coinTimer = 1.2 + Math.random() * 1.2;
+    }
+
+    for (const o of g.obstacles) {
+      o.prevZ = o.z;
+      o.z += scroll;
+      if (o.vx !== 0) {
+        o.life -= dt;
+        if (o.life > 0) {
+          o.x += o.vx * dt;
+          const edge = TRACK_HALF - o.hx;
+          if (o.x < -edge) { o.x = -edge; o.vx = Math.abs(o.vx); }
+          else if (o.x > edge) { o.x = edge; o.vx = -Math.abs(o.vx); }
+          if (o.type === "cow") o.mesh.rotation.y = o.vx > 0 ? 0 : Math.PI;
+        } else {
+          o.vx = 0;
+        }
+      }
+      if (o.spinner && o.vx !== 0) o.spinner.rotation.z -= (o.vx / ROLLER_R) * dt;
+      o.mesh.position.x = o.x;
+      o.mesh.position.z = o.z;
+    }
+
+    for (const p of g.pickups) {
+      p.z += scroll;
+      p.spinner.rotation.y += dt * 5;
+      p.mesh.position.z = p.z;
+      if (!p.taken && Math.abs(p.z) < SLED_HZ + 0.5 && Math.abs(p.x - g.sledX) < SLED_HX + 0.5) {
+        p.taken = true;
+        Sfx.play("coin");
+        g.runCoins++;
+      }
+    }
+    g.pickups = g.pickups.filter(p => {
+      if (p.taken || p.z > DESPAWN_Z) { scene.remove(p.mesh); return false; }
+      return true;
+    });
+
+    // Swept collision along z, so fast obstacles cannot skip past the sled.
+    for (const o of g.obstacles) {
+      if (o.spent) continue;
+      const zLo = Math.min(o.prevZ, o.z) - o.hz;
+      const zHi = Math.max(o.prevZ, o.z) + o.hz;
+      const zHit = zHi > -SLED_HZ + HIT_PAD && zLo < SLED_HZ - HIT_PAD;
+      const xHit = Math.abs(o.x - g.sledX) < o.hx + SLED_HX - HIT_PAD;
+      if (zHit && xHit) {
+        o.spent = true;
+        if (!blocked(g)) {
+          crash(g, o.type, 0);
+          break;
+        }
+      }
+    }
+
+    g.obstacles = g.obstacles.filter(o => {
+      if (o.spent || o.z > DESPAWN_Z) { scene.remove(o.mesh); return false; }
+      return true;
+    });
+  }
+
+  // ---------- HUD and panels ----------
+  const hudLeft = document.getElementById("hud-left");
+  const hudRight = document.getElementById("hud-right");
+  const hudItems = document.getElementById("hud-items");
+  const panel = document.getElementById("panel");
+  const panelTitle = document.getElementById("panel-title");
+  const panelLine1 = document.getElementById("panel-line1");
+  const panelLine2 = document.getElementById("panel-line2");
+  const btnStart = document.getElementById("btn-start");
+  const shopEl = document.getElementById("shop");
+  const shopBody = document.getElementById("shop-body");
+  const shopCoins = document.getElementById("shop-coins");
+  const toastEl = document.getElementById("toast");
+  let toastTimer = 0;
+
+  function toast(msg) {
+    toastEl.textContent = msg;
+    toastEl.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove("show"), 1600);
+  }
+
+  function renderHud(g) {
+    const m = Math.floor(g.distance);
+    const liveCoins = save.coins + (g.status === "playing" ? g.runCoins : 0);
+    hudLeft.textContent = `${m} m`;
+    hudRight.textContent = `Coins ${liveCoins} · Best ${save.best} m`;
+    let items = `Shield x${save.shield}   Immunity x${save.immunity}`;
+    if (g.immune > 0) items += `   Immune ${Math.ceil(g.immune)}s`;
+    hudItems.textContent = items + `   Sound ${Sfx.muted ? "off" : "on"} (M)`;
+
+    if (g.status === "playing") {
+      panel.classList.add("hidden");
+      return;
+    }
+    panel.classList.remove("hidden");
+    btnStart.disabled = g.status === "over" && g.overTimer < RESTART_DELAY;
+
+    if (g.status === "ready") {
+      panelTitle.textContent = "Sled Dodge 3D";
+      panelLine1.textContent = "Move the mouse to steer. Dodge the obstacles and collect coins.";
+      panelLine2.textContent = "Slamming into a side wall fast throws you off the track.";
+      btnStart.textContent = "Start run";
+    } else {
+      panelTitle.textContent = "Wiped out!";
+      panelLine1.textContent = g.hitType === "wall"
+        ? `You slammed into the side wall at ${m} m.`
+        : `You hit ${LABELS[g.hitType]} at ${m} m.`;
+      panelLine2.textContent = `Coins earned this run: ${g.runCoins}`;
+      btnStart.textContent = "Ride again";
+    }
+  }
+
+  // ---------- Shop ----------
+  function openShop() {
+    shopOpen = true;
+    shopEl.classList.remove("hidden");
+    renderShop();
+  }
+
+  function closeShop() {
+    shopOpen = false;
+    shopEl.classList.add("hidden");
+  }
+
+  function makeBtn(text, onClick, disabled = false, alt = false) {
+    const b = document.createElement("button");
+    b.className = "btn ui" + (alt ? " alt" : "");
+    b.textContent = text;
+    b.disabled = disabled;
+    b.addEventListener("click", onClick);
+    return b;
+  }
+
+  function addRow(label, desc, swatchColor, buttons) {
+    const row = document.createElement("div");
+    row.className = "row";
+    const info = document.createElement("div");
+    if (swatchColor !== undefined) {
+      const s = document.createElement("span");
+      s.className = "swatch";
+      s.style.background = "#" + swatchColor.toString(16).padStart(6, "0");
+      info.appendChild(s);
+    }
+    info.appendChild(document.createTextNode(label));
+    if (desc) {
+      const d = document.createElement("div");
+      d.className = "sub";
+      d.textContent = desc;
+      info.appendChild(d);
+    }
+    row.appendChild(info);
+    const holder = document.createElement("div");
+    for (const b of buttons) holder.appendChild(b);
+    row.appendChild(holder);
+    shopBody.appendChild(row);
+  }
+
+  function addHeading(text) {
+    const h = document.createElement("h3");
+    h.textContent = text;
+    shopBody.appendChild(h);
+  }
+
+  function buyConsumable(key) {
+    const item = SHOP_ITEMS[key];
+    if (save.coins < item.price) return;
+    save.coins -= item.price;
+    save[key]++;
+    persist();
+    renderShop();
+    toast(`Bought ${item.name}`);
+  }
+
+  function buyCatalog(item, ownedKey, equippedKey) {
+    if (save.coins < item.price) return;
+    save.coins -= item.price;
+    save[ownedKey].push(item.id);
+    save[equippedKey] = item.id;
+    applySkins();
+    persist();
+    renderShop();
+    toast(`Bought ${item.name}`);
+  }
+
+  function addCatalog(title, list, ownedKey, equippedKey, swatchKey) {
+    addHeading(title);
+    for (const item of list) {
+      const owned = save[ownedKey].includes(item.id);
+      const equipped = save[equippedKey] === item.id;
+      let btn;
+      if (!owned) {
+        btn = makeBtn(`Buy (${item.price})`, () => buyCatalog(item, ownedKey, equippedKey), save.coins < item.price);
+      } else if (equipped) {
+        btn = makeBtn("Equipped", () => {}, true);
+      } else {
+        btn = makeBtn("Equip", () => {
+          save[equippedKey] = item.id;
+          applySkins();
+          persist();
+          renderShop();
+        });
+      }
+      addRow(item.name, "", item[swatchKey], [btn]);
+    }
+  }
+
+  function renderShop() {
+    shopCoins.textContent = `Coins: ${save.coins}`;
+    shopBody.textContent = "";
+
+    addHeading("Power-ups");
+    for (const key of Object.keys(SHOP_ITEMS)) {
+      const item = SHOP_ITEMS[key];
+      addRow(`${item.name} (owned ${save[key]})`, item.desc, undefined,
+        [makeBtn(`Buy (${item.price})`, () => buyConsumable(key), save.coins < item.price)]);
+    }
+
+    addCatalog("Sled designs", SLEDS, "sleds", "sled", "body");
+    addCatalog("Riders", RIDERS, "riders", "rider", "suit");
+  }
+
+  // ---------- Input ----------
+  function action() {
+    if (shopOpen) return;
+    if (game.status === "ready" || (game.status === "over" && game.overTimer >= RESTART_DELAY)) {
+      startRun();
+    }
+  }
+
+  document.getElementById("btn-start").addEventListener("click", action);
+  document.getElementById("btn-shop").addEventListener("click", openShop);
+  document.getElementById("btn-shop-close").addEventListener("click", closeShop);
+
+  window.addEventListener("pointermove", (e) => {
+    if (!shopOpen) pointerNdcX = (e.clientX / window.innerWidth) * 2 - 1;
+  });
+
+  window.addEventListener("pointerdown", (e) => {
+    Sfx.unlock();
+    if (e.target && e.target.closest && e.target.closest(".ui")) return;
+    pointerNdcX = (e.clientX / window.innerWidth) * 2 - 1;
+    action();
+  });
+
+  window.addEventListener("keydown", (e) => {
+    Sfx.unlock();
+    if (e.code === "Escape") {
+      closeShop();
+    } else if (e.code === "KeyM") {
+      Sfx.toggleMute();
+    } else if (e.code === "KeyS" && !shopOpen && game.status !== "playing") {
+      openShop();
+    } else if (e.code === "Space" || e.code === "Enter") {
+      e.preventDefault();
+      if (!e.repeat) action();
+    }
+  });
+
+  // ---------- Sizing and loop ----------
+  function resize() {
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    applyCamera(0);
+    sledScreenY = sledCenter.clone().project(camera).y;
+  }
+
+  window.addEventListener("resize", resize);
+
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    update(dt);
+    Sfx.ambient(game.status === "playing" ? game.speed / MAX_SPEED : 0);
+    renderHud(game);
+    applyCamera(game.shake * 0.6);
+    renderer.render(scene, camera);
+    requestAnimationFrame(frame);
+  }
+
+  applySkins();
+  resize();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
